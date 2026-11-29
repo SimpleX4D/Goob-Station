@@ -24,17 +24,23 @@ using PhysicsTransform = Robust.Shared.Physics.Transform;
 
 namespace Content.Server.Light.EntitySystems;
 
-// Sunlight Changes: Share one opaque shadow envelope across the active views of a map.
+/// <summary>
+/// Builds a shared silhouette from the map's opaque fixtures, then sends each session the light bands for its views.
+/// Nearby moving grids are sent separately so their shadows can follow the client's interpolated transforms.
+/// </summary>
 public sealed class MapSunlightSystem : EntitySystem
 {
+    // Eight server samples per second. View padding lets nearby camera positions share one sample.
     private const float Interval = 0.125f;
     private const float ViewStep = 8f;
     private const float ViewPadding = 8f;
     private const float MaxViewRadius = 64f;
     private const float GridPadding = 2f;
+    // Large or complex grids stay in the server silhouette to bound the size of the contour payload.
     private const float MaxMovingGridSide = 96f;
     private const int MaxMovingGrids = 8;
     private const int MaxMovingPolygons = 256;
+    // Brief stops keep a grid in the client projection path instead of switching between two representations.
     private static readonly TimeSpan MotionHold = TimeSpan.FromSeconds(1);
     private static readonly ProtoId<TagPrototype> WallTag = "Wall";
     private static readonly MapSunlightSnapshot ClearSnapshot = new([], []);
@@ -60,7 +66,7 @@ public sealed class MapSunlightSystem : EntitySystem
     {
         base.Initialize();
         _transform.OnGlobalMoveEvent += OnGridMoved;
-        // Sunlight Changes: Force a fresh snapshot after a live disable clears the renderer on each client.
+        // Clearing the last-sent snapshots forces a resend after the clients discard their masks on disable.
         Subs.CVar(_cfg, CCVars.StationSunlightRender, _ =>
         {
             _movingUntil.Clear();
@@ -77,6 +83,7 @@ public sealed class MapSunlightSystem : EntitySystem
 
     private void OnGridMoved(ref MoveEvent args)
     {
+        // Record the grid's own motion, including changes that do not leave a nonzero physics velocity.
         if (args.Component.GridUid == args.Sender && !args.ParentChanged
             && (args.OldPosition != args.NewPosition || args.OldRotation != args.NewRotation)
             && _cfg.GetCVar(CCVars.StationSunlightRender))
@@ -93,6 +100,7 @@ public sealed class MapSunlightSystem : EntitySystem
             return;
 
         _elapsed %= Interval;
+        // Collect all receiver bounds before querying fixtures so views of the same map share the heavy work.
         _maps.Clear();
         _recipients.Clear();
         foreach (var (grid, until) in _movingUntil)
@@ -115,6 +123,7 @@ public sealed class MapSunlightSystem : EntitySystem
             List<View>? views = null;
             if (session.AttachedEntity is { } viewer)
                 AddView(viewer, radius, ref views);
+            // Spectator and remote cameras can request sunlight for a different map than the attached entity.
             foreach (var camera in session.ViewSubscriptions)
             {
                 if (camera != session.AttachedEntity)
@@ -148,7 +157,7 @@ public sealed class MapSunlightSystem : EntitySystem
             radius *= eye.PvsScale;
         }
 
-        // Sunlight Changes: Keep the receiver fixed through small camera moves so the client can retain its mesh and mask.
+        // Snap the center to an 8 m grid so ordinary movement does not replace the receiver mesh every server sample.
         center = new Vector2(MathF.Round(center.X / ViewStep), MathF.Round(center.Y / ViewStep)) * ViewStep;
         radius = Math.Clamp(radius + ViewPadding, ViewPadding, MaxViewRadius);
         var bounds = Box2.CenteredAround(center, new Vector2(radius * 2f));
@@ -166,6 +175,7 @@ public sealed class MapSunlightSystem : EntitySystem
             return;
         }
 
+        // Sun-space X is distance along the rays and Y identifies the parallel rays across the map.
         var direction = -sun.StarBearing.ToWorldVec();
         var worldToSun = new Matrix3x2(direction.X, -direction.Y, direction.Y, direction.X, 0f, 0f);
         var sample = new MapGeometry(netMap, xform.MapID, direction, worldToSun, worldToSun.TransformBox(bounds));
@@ -186,13 +196,15 @@ public sealed class MapSunlightSystem : EntitySystem
             var toSun = toWorld * map.WorldToSun;
             var localBounds = grid.Comp.LocalAABB.Enlarged(GridPadding);
             var bounds = toSun.TransformBox(localBounds);
+            // A grid can shade these receivers only if it overlaps their transverse range and reaches upstream of them.
             if (bounds.Left >= map.Bounds.Right || bounds.Bottom >= map.Bounds.Top || bounds.Top <= map.Bounds.Bottom)
                 continue;
 
             if (TryCaptureGrid(map, grid.Owner, broadphase, localBounds, toWorld, toSun))
                 continue;
 
-            // Sunlight Changes: Retain upstream light blockers even when their grid is outside the client's view.
+            // Follow the entire upstream corridor, including grids outside the client's PVS.
+            // Broadphase queries use grid-local coordinates, so transform a conservative box back to the grid.
             var overlap = new Box2(bounds.Left, Math.Max(bounds.Bottom, map.Bounds.Bottom),
                 Math.Min(bounds.Right, map.Bounds.Right), Math.Min(bounds.Top, map.Bounds.Top));
             Matrix3x2.Invert(toSun, out var toGrid);
@@ -215,16 +227,11 @@ public sealed class MapSunlightSystem : EntitySystem
         var pose = system._physics.GetLocalPhysicsTransform(proxy.Entity, xform);
         if (fixture.Shape is PolygonShape { VertexCount: >= 3 } polygon)
         {
-            var previous = Vector2.Transform(PhysicsTransform.Mul(pose, polygon.Vertices[polygon.VertexCount - 1]), query.GridToSun);
-            for (var i = 0; i < polygon.VertexCount; i++)
-            {
-                var point = Vector2.Transform(PhysicsTransform.Mul(pose, polygon.Vertices[i]), query.GridToSun);
-                AddFrontEdge(ref query, previous, point);
-                previous = point;
-            }
+            AddPolygonEdges(ref query, polygon.Vertices, pose);
         }
         else if (fixture.Shape is PhysShapeCircle circle)
         {
+            // Only the semicircle facing the star can be the first hit along a ray.
             var center = Vector2.Transform(PhysicsTransform.Mul(pose, circle.Position), query.GridToSun);
             var previous = center + Vector2.UnitY * circle.Radius;
             const int segments = 12;
@@ -240,7 +247,7 @@ public sealed class MapSunlightSystem : EntitySystem
         return true;
     }
 
-    // Sunlight Changes: Share the fixture filter so a shadow does not change material when its grid starts moving.
+    // Use the same material rules for server-baked and client-projected shadows.
     private bool IsOpaque(in FixtureProxy proxy,
         [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out TransformComponent? xform)
     {
@@ -249,14 +256,26 @@ public sealed class MapSunlightSystem : EntitySystem
             && TryComp(proxy.Entity, out xform) && xform.Anchored && BlocksLight(proxy.Entity);
     }
 
-    // Sunlight Changes: Diagonal walls may omit the engine occluder even though their physics shape still blocks daylight.
+    // Diagonal walls may omit the engine occluder. Their physics shape still blocks daylight.
     private bool BlocksLight(EntityUid uid) => _tags.HasTag(uid, WallTag)
         || TryComp<OccluderComponent>(uid, out var occluder) && occluder.Enabled;
 
     private static void AddFrontEdge(ref ContourQuery query, Vector2 a, Vector2 b)
     {
+        // A descending edge of a counterclockwise polygon faces the star along negative X.
         if (a.Y > b.Y && Math.Min(a.X, b.X) < query.Bounds.Right && a.Y > query.Bounds.Bottom && b.Y < query.Bounds.Top)
             query.Edges.Add(SunlightSegment.FromPoints(a, b));
+    }
+
+    private static void AddPolygonEdges(ref ContourQuery query, ReadOnlySpan<Vector2> vertices, PhysicsTransform pose)
+    {
+        var previous = Vector2.Transform(PhysicsTransform.Mul(pose, vertices[^1]), query.GridToSun);
+        foreach (var vertex in vertices)
+        {
+            var point = Vector2.Transform(PhysicsTransform.Mul(pose, vertex), query.GridToSun);
+            AddFrontEdge(ref query, previous, point);
+            previous = point;
+        }
     }
 
     private bool TryCaptureGrid(MapGeometry map, EntityUid uid, BroadphaseComponent broadphase,
@@ -271,7 +290,7 @@ public sealed class MapSunlightSystem : EntitySystem
         if (!map.Views.Exists(view => view.Intersects(worldBounds)))
             return false;
 
-        // Sunlight Changes: Gather the entire local contour so a rotation can reveal edges absent from the current silhouette.
+        // Send the full grid-local polygon. A rotation can reveal edges outside the current silhouette.
         var capture = new GridCapture(this, budget);
         broadphase.StaticTree.QueryAabb(ref capture, CollectLocalFixture, localBounds, approx: true);
         if (!capture.Incomplete)
@@ -292,7 +311,7 @@ public sealed class MapSunlightSystem : EntitySystem
             && (Math.Abs(body.AngularVelocity) > 0.001f || body.LinearVelocity.LengthSquared() > 0.0001f))
             return true;
 
-        // Sunlight Changes: Prepare enabled shuttles before they turn to avoid waiting a snapshot when thrust starts.
+        // Capture enabled shuttles in advance so the first frame of motion can already use a client pose.
         return TryComp(uid, out ShuttleComponent? shuttle) && shuttle.Enabled
             && (shuttle.AngularThrust > 0f || Array.Exists(shuttle.LinearThrust, force => force > 0f));
     }
@@ -302,9 +321,9 @@ public sealed class MapSunlightSystem : EntitySystem
         if (!capture.System.IsOpaque(proxy, out var xform))
             return true;
 
-        if (proxy.Fixture.Shape is not PolygonShape { VertexCount: >= 3 } polygon
-            || polygon.VertexCount + 2 > SunlightProjectionGeometry.MaxVertices || capture.Contours.Count >= capture.Budget)
+        if (proxy.Fixture.Shape is not PolygonShape { VertexCount: >= 3 } polygon || capture.Contours.Count >= capture.Budget)
         {
+            // Fall back to the server silhouette for the whole grid rather than sending a partial shadow.
             capture.Incomplete = true;
             return false;
         }
@@ -319,6 +338,8 @@ public sealed class MapSunlightSystem : EntitySystem
 
     private void SendChangedViews(ICommonSession session, List<View> views)
     {
+        // Pick one set of client-projected grids per map, shared by all views of that map for this session.
+        // Bit i matches map.Grids[i] and identifies which contours the server must omit from the light bands.
         _liveByMap.Clear();
         List<MapSunlightGrid>? grids = null;
         foreach (var view in views)
@@ -339,26 +360,24 @@ public sealed class MapSunlightSystem : EntitySystem
         }
 
         var regions = new MapSunlightRegion[views.Count];
-        Span<SunlightEnvelope.ViewSlice> slices = stackalloc SunlightEnvelope.ViewSlice[3];
         for (var i = 0; i < regions.Length; i++)
         {
             var view = views[i];
             var map = _maps[view.Map];
             var live = _liveByMap[view.Map];
+            // Other sessions with the same receiver and grid selection can reuse this region during the current sample.
             var key = (view.Bounds, live);
             if (!map.Regions.TryGetValue(key, out var region))
             {
-                var count = SunlightEnvelope.GetViewSlices(view.Bounds, map.WorldToSun, slices);
-                var lit = new List<SunlightTrapezoid>();
-                SunlightEnvelope.ClipEnvelope(GetEnvelope(map, live), slices[..count], lit);
-                region = new MapSunlightRegion(view.Map, view.Bounds, map.Direction, lit.ToArray());
+                var lit = SunlightEnvelope.GetLightBands(GetEnvelope(map, live), map.WorldToSun.TransformBox(view.Bounds));
+                region = new MapSunlightRegion(view.Map, view.Bounds, map.Direction, lit);
                 map.Regions.Add(key, region);
             }
 
             regions[i] = region;
         }
 
-        // Sunlight Changes: Send changed geometry reliably and leave identical masks and mesh buffers valid on the client.
+        // Compare geometry before sending. Stationary views keep the same cached mesh and mask on the client.
         var snapshot = new MapSunlightSnapshot(regions, grids?.ToArray() ?? []);
         if (_sent.TryGetValue(session, out var previous) && previous.SameRegions(snapshot) && previous.SameGrids(snapshot))
             return;
@@ -367,8 +386,8 @@ public sealed class MapSunlightSystem : EntitySystem
         RaiseNetworkEvent(snapshot, session);
     }
 
-    // Sunlight Changes: Bake distant grids for this recipient so their shadows survive PVS culling without a live layer.
-    private static List<SunlightSegment> GetEnvelope(MapGeometry map, int live)
+    // Fold grids outside this session's live selection back into its server silhouette using their latest server poses.
+    private List<SunlightSegment> GetEnvelope(MapGeometry map, int live)
     {
         if (live == (1 << map.Grids.Count) - 1)
             return map.Envelope;
@@ -377,23 +396,16 @@ public sealed class MapSunlightSystem : EntitySystem
             return baked;
 
         var edges = new List<SunlightSegment>(map.Envelope);
+        var query = new ContourQuery(this, map.Bounds, edges);
         for (var i = 0; i < map.Grids.Count; i++)
         {
             if ((live & (1 << i)) != 0)
                 continue;
 
             var grid = map.Grids[i];
+            query.GridToSun = grid.ToSun;
             foreach (var contour in grid.Data.Contours)
-            {
-                var previous = Vector2.Transform(contour[^1], grid.ToSun);
-                foreach (var point in contour)
-                {
-                    var next = Vector2.Transform(point, grid.ToSun);
-                    if (previous.Y > next.Y)
-                        edges.Add(SunlightSegment.FromPoints(previous, next));
-                    previous = next;
-                }
-            }
+                AddPolygonEdges(ref query, contour, PhysicsTransform.Empty);
         }
 
         baked = SunlightEnvelope.Build(edges);
@@ -414,6 +426,7 @@ public sealed class MapSunlightSystem : EntitySystem
         public readonly Dictionary<(Box2, int), MapSunlightRegion> Regions = new();
         public readonly Dictionary<int, List<SunlightSegment>> Baked = new();
         public int MovingPolygons;
+        // Views are in world space, whereas Bounds encloses those views in the coordinate system of the sunlight.
         public Box2 Bounds = bounds;
         public List<SunlightSegment> Envelope = [];
     }

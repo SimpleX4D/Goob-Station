@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-# Sunlight Changes: Composite one directional mask into the existing light target, with optional two-frame sampling.
+# StencilMask marks receivers with 1 and StencilClear cuts out moving shadows with 0.
+# This unshaded canvas pass writes the white alpha mask only where a receiver is still marked.
 - type: shader
-  id: MapSunlight
-  kind: source
-  path: /Textures/Shaders/map_sunlight.swsl
+  id: MapSunlightReadCoverage
+  kind: canvas
+  light_mode: unshaded
+  stencil:
+    ref: 1
+    func: Equal

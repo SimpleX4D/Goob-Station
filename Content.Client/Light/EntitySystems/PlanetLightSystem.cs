@@ -39,8 +39,9 @@ public sealed class PlanetLightSystem : EntitySystem
 
     private bool _ambientOcclusion;
 
-    // Sunlight Changes: Keep only the active connection's receiver geometry.
     [Dependency] private IBaseClient _client = default!;
+
+    /// <summary>The latest receiver geometry for this connection, shared by all active viewports.</summary>
     internal MapSunlightSnapshot? Sunlight { get; private set; }
 
     public override void Initialize()
@@ -62,11 +63,10 @@ public sealed class PlanetLightSystem : EntitySystem
         _overlayMan.AddOverlay(new LightBlurOverlay());
         _overlayMan.AddOverlay(new SunShadowOverlay());
         _overlayMan.AddOverlay(new AfterLightTargetOverlay());
-        // Sunlight Changes: Composite direct sunlight after ambient, roof and tile lighting are in the light target.
+        // The sunlight overlay runs after ambient, roof and tile lighting are in the light target.
         Subs.CVar(_cfgManager, CCVars.StationSunlightRender, SetSunlightRender, true);
     }
 
-    // Sunlight Changes: Remove the overlay on a server-wide disable so render history cannot survive a policy change.
     private void SetSunlightRender(bool enabled)
     {
         if (enabled)
@@ -76,6 +76,7 @@ public sealed class PlanetLightSystem : EntitySystem
         }
         else
         {
+            // A disable drops all per-viewport masks. The server will resend fresh geometry on re-enable.
             Sunlight = null;
             if (_overlayMan.TryGetOverlay<MapSunlightOverlay>(out var overlay))
             {
@@ -87,11 +88,13 @@ public sealed class PlanetLightSystem : EntitySystem
 
     private void OnSunlightSnapshot(MapSunlightSnapshot snapshot)
     {
+        // The server sends an empty snapshot when the session leaves its last sunlit view.
         Sunlight = snapshot.Regions.Length > 0 ? snapshot : null;
     }
 
     private void OnRunLevelChanged(object? sender, RunLevelChangedEventArgs ev)
     {
+        // Network identifiers can be reused by the next connection.
         if (ev.NewLevel != ClientRunLevel.InGame)
             Sunlight = null;
     }
@@ -111,7 +114,6 @@ public sealed class PlanetLightSystem : EntitySystem
         _overlayMan.RemoveOverlay<SunShadowOverlay>();
         _overlayMan.RemoveOverlay<AfterLightTargetOverlay>();
         _client.RunLevelChanged -= OnRunLevelChanged;
-        // Sunlight Changes: Release both frame masks when the client entity systems shut down.
         SetSunlightRender(false);
     }
 }

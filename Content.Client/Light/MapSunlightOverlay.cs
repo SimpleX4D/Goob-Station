@@ -3,40 +3,39 @@
 using System.Numerics;
 using Content.Client.Graphics;
 using Content.Client.Light.EntitySystems;
-using Content.Shared.CCVar;
 using Content.Shared.Light;
 using Content.Shared.Light.Components;
 using Robust.Client.Graphics;
-using Robust.Shared.Configuration;
 using Robust.Shared.Enums;
 using Robust.Shared.Graphics;
 using Robust.Shared.Prototypes;
-using Robust.Shared.Timing;
 
 namespace Content.Client.Light;
 
-// Sunlight Changes: Rasterize the same opaque light strips as Full and keep the mask fixed in world space between updates.
+/// <summary>
+/// Draws the current sunlight mask on top of ambient lighting. The server supplies distant shadows as light bands,
+/// and this overlay projects nearby moving shadows using the client's interpolated grid poses.
+/// </summary>
 internal sealed class MapSunlightOverlay : Overlay
 {
+    // Padding lets the same world-aligned pixels cover small camera pans. Keep bilinear sampling away from the edge.
     private const int Padding = 32;
     private const int FilterMargin = 2;
     private static readonly ProtoId<ShaderPrototype> Unshaded = "unshaded";
-    private static readonly ProtoId<ShaderPrototype> Composite = "MapSunlight";
-    private static readonly RenderTargetFormatParameters MaskFormat = new(RenderTargetColorFormat.Rgba8);
+    private static readonly ProtoId<ShaderPrototype> WriteCoverage = "StencilMask";
+    private static readonly ProtoId<ShaderPrototype> ClearCoverage = "StencilClear";
+    private static readonly ProtoId<ShaderPrototype> ReadCoverage = "MapSunlightReadCoverage";
+    private static readonly RenderTargetFormatParameters MaskFormat = new(RenderTargetColorFormat.Rgba8, hasDepthStencil: true);
     private static readonly TextureSampleParameters MaskSampling = new() { Filter = true };
 
     [Dependency] private IClyde _clyde = default!;
-    [Dependency] private IConfigurationManager _cfg = default!;
     [Dependency] private IEntityManager _entities = default!;
-    [Dependency] private IGameTiming _timing = default!;
     [Dependency] private IPrototypeManager _prototypes = default!;
 
     private readonly PlanetLightSystem _lighting;
     private readonly SharedTransformSystem _transform;
-    private readonly Vector2[] _shadow = new Vector2[SunlightProjectionGeometry.MaxVertices];
     private readonly List<Vector2> _liveVertices = new();
     private readonly OverlayResourceCache<ViewportMask> _masks = new();
-    private ShaderInstance? _composite;
 
     public override OverlaySpace Space => OverlaySpace.BeforeLighting;
 
@@ -57,14 +56,12 @@ internal sealed class MapSunlightOverlay : Overlay
 
         var cache = _masks.GetForViewport(viewport, static _ => new ViewportMask());
         var map = _entities.GetNetEntity(args.MapUid);
-        var sameMap = cache.Map == map;
-        var previousDirection = cache.Direction;
-        var geometryChanged = !sameMap || cache.Snapshot == null;
-        var partitionChanged = false;
+        var geometryChanged = cache.Map != map || cache.Snapshot == null;
         if (geometryChanged || cache.Snapshot != snapshot)
         {
+            // A snapshot can update only a shuttle's fallback pose. Reuse the static triangles when the bands match.
             geometryChanged |= cache.Snapshot == null || !snapshot.SameRegions(cache.Snapshot);
-            partitionChanged = cache.SetLiveGrids(snapshot, map);
+            cache.SetLiveGrids(snapshot, map);
             cache.Snapshot = snapshot;
             if (geometryChanged)
                 cache.SetGeometry(snapshot, map);
@@ -76,52 +73,37 @@ internal sealed class MapSunlightOverlay : Overlay
         var scale = viewport.RenderScale * (light.Size / (Vector2) viewport.Size);
         var worldToLight = light.GetWorldToLocalMatrix(eye, scale);
         var size = light.Size + new Vector2i(2 * Padding, 2 * Padding);
-        var previous = cache.Mask;
-        var previousOffset = cache.WorldToMask.Translation - worldToLight.Translation;
-        var fits = previous?.Size == size && FitsMask(cache.WorldToMask, worldToLight, previousOffset);
-        var temporal = _cfg.GetCVar(CCVars.StationSunlightTemporal);
-        var frame = _timing.CurFrame;
-
-        // Sunlight Changes: Consume only the previous raw frame, and discard it on map, angle, viewport or camera cuts.
-        var blendPrevious = geometryChanged && !partitionChanged && sameMap && previousDirection == cache.Direction && fits
-            && temporal && cache.Temporal && unchecked(cache.Frame + 1) == frame;
-        if (blendPrevious)
-            (cache.Mask, cache.Spare) = (cache.Spare, cache.Mask);
-
-        if (geometryChanged || !fits)
-            RenderMask(cache, args.WorldHandle, size, worldToLight);
-
-        if (!temporal && cache.Spare is { } spare)
+        var offset = cache.WorldToMask.Translation - worldToLight.Translation;
+        var fits = cache.Mask?.Size == size && FitsMask(cache.WorldToMask, worldToLight, offset);
+        var liveChanged = UpdateLivePoses(cache, args.MapUid);
+        if (!fits)
         {
-            spare.Dispose();
-            cache.Spare = null;
+            // Quantize the mask origin to the light pixel grid so a camera pan does not re-rasterize the edges.
+            cache.WorldToMask = worldToLight with
+            {
+                Translation = new Vector2(MathF.Round(worldToLight.M31) + Padding, MathF.Round(worldToLight.M32) + Padding),
+            };
+            offset = cache.WorldToMask.Translation - worldToLight.Translation;
         }
 
+        if (geometryChanged || !fits || liveChanged)
+            RenderMask(cache, args.WorldHandle, size);
+
         var mask = cache.Mask!;
-        var live = RenderLiveMask(cache, args.WorldHandle, args.MapUid, size);
-        var shader = _composite ??= _prototypes.Index(Composite).InstanceUnique();
-        shader.SetParameter("CurrentOffset", ToTextureOffset(cache.WorldToMask.Translation - worldToLight.Translation));
-        shader.SetParameter("PreviousOffset", ToTextureOffset(previousOffset));
-        shader.SetParameter("PreviousMask", blendPrevious ? previous!.Texture : mask.Texture);
-        shader.SetParameter("BlendPrevious", blendPrevious);
-        shader.SetParameter("ApplyLiveMask", live != null);
-        shader.SetParameter("LiveMask", live?.Texture ?? Texture.White);
-
-        var bounds = args.WorldBounds;
-        var handle = args.WorldHandle;
+        // Both targets use top-left pixel coordinates. Draw the padded texture offset against the light target;
+        // the framebuffer clips the excess, and the usual texture sampler handles fractional camera positions.
+        var screen = args.RenderHandle.DrawingHandleScreen;
+        var destination = new UIBox2(-offset.X, -offset.Y, size.X - offset.X, size.Y - offset.Y);
         var color = sun.Color;
-        handle.RenderInRenderTarget(light, () =>
+        screen.RenderInRenderTarget(light, () =>
         {
-            handle.SetTransform(worldToLight);
-            handle.UseShader(shader);
-            handle.DrawTextureRect(mask.Texture, bounds, color);
+            screen.SetTransform(Matrix3x2.Identity);
+            screen.UseShader(_prototypes.Index(Unshaded).Instance());
+            screen.DrawTextureRect(mask.Texture, destination, color);
         }, null);
-
-        cache.Frame = frame;
-        cache.Temporal = temporal;
     }
 
-    private void RenderMask(ViewportMask cache, DrawingHandleWorld handle, Vector2i size, Matrix3x2 worldToLight)
+    private void RenderMask(ViewportMask cache, DrawingHandleWorld handle, Vector2i size)
     {
         if (cache.Mask?.Size != size)
         {
@@ -129,101 +111,76 @@ internal sealed class MapSunlightOverlay : Overlay
             cache.Mask = _clyde.CreateRenderTarget(size, MaskFormat, MaskSampling, "map-sunlight-mask");
         }
 
-        // Sunlight Changes: Anchor the padded mask at integer pixels. Camera translations then change sampling coordinates,
-        // while shared strip edges stay on the same raster grid even when the mask has to be recentered.
-        var offset = worldToLight.Translation;
-        worldToLight.Translation = new Vector2(MathF.Round(offset.X) + Padding, MathF.Round(offset.Y) + Padding);
-        cache.WorldToMask = worldToLight;
-        var direction = cache.Direction;
-        var sunToWorld = new Matrix3x2(direction.X, direction.Y, -direction.Y, direction.X, 0f, 0f);
+        BuildLiveShadows(cache, size);
+        var sunToMask = cache.SunToWorld * cache.WorldToMask;
         handle.RenderInRenderTarget(cache.Mask, () =>
         {
-            handle.UseShader(_prototypes.Index(Unshaded).Instance());
-            handle.SetTransform(worldToLight);
-            foreach (var bounds in cache.Bounds)
-                handle.DrawRect(bounds, Color.Black);
-
             if (cache.Vertices.Count == 0)
                 return;
 
-            handle.SetTransform(sunToWorld * worldToLight);
+            // First mark where the server evaluated the light. The stencil covers the union of all regions on this map.
+            handle.UseShader(_prototypes.Index(WriteCoverage).Instance());
+            handle.SetTransform(cache.WorldToMask);
+            foreach (var bounds in cache.Bounds)
+                handle.DrawRect(bounds, Color.White);
+
+            // Moving shadows punch holes in that coverage at their current poses.
+            handle.SetTransform(sunToMask);
+            if (_liveVertices.Count != 0)
+            {
+                handle.UseShader(_prototypes.Index(ClearCoverage).Instance());
+                handle.DrawPrimitives(DrawPrimitiveTopology.TriangleList, _liveVertices, Color.White);
+            }
+
+            // Only pixels still marked in stencil can receive direct light from a static band.
+            handle.UseShader(_prototypes.Index(ReadCoverage).Instance());
             handle.DrawPrimitives(DrawPrimitiveTopology.TriangleList, cache.Vertices, Color.White);
-        }, Color.Transparent);
+        }, Color.White.WithAlpha(0f)); // Keep RGB white so bilinear filtering affects only the mask's alpha.
     }
 
-    private IRenderTexture? RenderLiveMask(ViewportMask cache, DrawingHandleWorld handle, EntityUid map, Vector2i size)
+    private bool UpdateLivePoses(ViewportMask cache, EntityUid map)
     {
-        if (cache.Grids.Count == 0)
-        {
-            cache.LiveMask?.Dispose();
-            cache.LiveMask = null;
-            return null;
-        }
-
-        var dirty = cache.LiveDirty || cache.LiveTransform != cache.WorldToMask || cache.LiveDirection != cache.Direction;
+        var changed = cache.LiveDirty;
+        cache.LiveDirty = false;
         if (cache.LivePoses.Length != cache.Grids.Count)
             cache.LivePoses = new Matrix3x2?[cache.Grids.Count];
 
-        // Sunlight Changes: Read the current interpolated grid transform, even when no lighting snapshot arrived.
+        // The client's transform interpolation runs between snapshots. A change here alone invalidates the mask.
         for (var i = 0; i < cache.Grids.Count; i++)
         {
             var pose = GetGridPose(_entities, _transform, cache.Grids[i], map);
-            dirty |= cache.LivePoses[i] != pose;
+            changed |= cache.LivePoses[i] != pose;
             cache.LivePoses[i] = pose;
         }
 
-        if (cache.LiveMask?.Size != size)
-        {
-            cache.LiveMask?.Dispose();
-            cache.LiveMask = _clyde.CreateRenderTarget(size, new RenderTargetFormatParameters(RenderTargetColorFormat.R8),
-                MaskSampling, "map-sunlight-live-mask");
-            dirty = true;
-        }
+        return changed;
+    }
 
-        if (!dirty)
-            return cache.LiveMask;
-
-        cache.LiveDirty = false;
-        cache.LiveTransform = cache.WorldToMask;
-        cache.LiveDirection = cache.Direction;
-        Matrix3x2.Invert(cache.WorldToMask, out var maskToWorld);
-        // Sunlight Changes: Extend through the padded target so reusing the mask during camera pans cannot expose the end of a shadow.
-        var bounds = maskToWorld.TransformBox(new Box2(0, 0, size.X, size.Y));
-        var farDepth = SunlightProjectionGeometry.FarDepth(bounds, cache.Direction);
+    private void BuildLiveShadows(ViewportMask cache, Vector2i size)
+    {
         _liveVertices.Clear();
+        if (cache.Grids.Count == 0 || cache.Vertices.Count == 0)
+            return;
+
+        Matrix3x2.Invert(cache.WorldToMask, out var maskToWorld);
+        // Extend through the padded target. A shadow must reach into the margin that a subsequent camera pan can reveal.
+        var worldToSun = cache.WorldToSun;
+        var farDepth = (maskToWorld * worldToSun).TransformBox(new Box2(0, 0, size.X, size.Y)).Right;
         for (var i = 0; i < cache.Grids.Count; i++)
         {
             if (cache.LivePoses[i] is not { } pose)
                 continue;
 
+            var gridToSun = pose * worldToSun;
             foreach (var contour in cache.Grids[i].Contours)
-            {
-                var count = SunlightProjectionGeometry.Project(contour, pose, cache.Direction, farDepth, _shadow);
-                for (var vertex = 1; vertex < count - 1; vertex++)
-                {
-                    _liveVertices.Add(_shadow[0]);
-                    _liveVertices.Add(_shadow[vertex]);
-                    _liveVertices.Add(_shadow[vertex + 1]);
-                }
-            }
+                AddShadowVertices(_liveVertices, contour, gridToSun, farDepth);
         }
-
-        handle.RenderInRenderTarget(cache.LiveMask, () =>
-        {
-            if (_liveVertices.Count == 0)
-                return;
-
-            handle.UseShader(_prototypes.Index(Unshaded).Instance());
-            handle.SetTransform(cache.WorldToMask);
-            handle.DrawPrimitives(DrawPrimitiveTopology.TriangleList, _liveVertices, Color.Black);
-        }, Color.White);
-
-        return cache.LiveMask;
     }
 
     internal static Matrix3x2? GetGridPose(IEntityManager entities, SharedTransformSystem transform,
         MapSunlightGrid group, EntityUid map)
     {
+        // A known grid on a different map stopped casting here. If it is outside PVS, use the server's last pose.
         if (entities.TryGetEntity(group.Grid, out var grid)
             && entities.TryGetComponent(grid.Value, out TransformComponent? xform) && xform.MapUid is { } gridMap)
             return gridMap == map ? transform.GetWorldMatrix(xform) : null;
@@ -231,14 +188,40 @@ internal sealed class MapSunlightOverlay : Overlay
         return Matrix3x2.CreateRotation((float) group.Rotation.Theta) * Matrix3x2.CreateTranslation(group.Position);
     }
 
+    internal static void AddShadowVertices(List<Vector2> vertices, ReadOnlySpan<Vector2> contour, Matrix3x2 gridToSun, float farDepth)
+    {
+        var previous = Vector2.Transform(contour[^1], gridToSun);
+        foreach (var vertex in contour)
+        {
+            var point = Vector2.Transform(vertex, gridToSun);
+            // For a CCW contour, these edges face the sun along negative X.
+            if (previous.Y > point.Y && Math.Min(previous.X, point.X) < farDepth)
+            {
+                var end = Math.Max(farDepth, Math.Max(previous.X, point.X));
+                AddQuad(vertices, point, new Vector2(end, point.Y), new Vector2(end, previous.Y), previous);
+            }
+
+            previous = point;
+        }
+    }
+
+    private static void AddQuad(List<Vector2> vertices, Vector2 a, Vector2 b, Vector2 c, Vector2 d)
+    {
+        vertices.Add(a);
+        vertices.Add(b);
+        vertices.Add(c);
+        vertices.Add(a);
+        vertices.Add(c);
+        vertices.Add(d);
+    }
+
     private static bool FitsMask(Matrix3x2 mask, Matrix3x2 current, Vector2 offset)
     {
+        // Reuse rasterized pixels for translations only. A zoom or eye rotation changes the other matrix components.
         return (mask with { Translation = current.Translation }) == current
             && offset.X is >= FilterMargin and <= 2 * Padding - FilterMargin
             && offset.Y is >= FilterMargin and <= 2 * Padding - FilterMargin;
     }
-
-    private static Vector2 ToTextureOffset(Vector2 topDown) => new(topDown.X, 2 * Padding - topDown.Y);
 
     protected override void DisposeBehavior()
     {
@@ -252,22 +235,19 @@ internal sealed class MapSunlightOverlay : Overlay
         public readonly List<Vector2> Vertices = new();
         public readonly List<MapSunlightGrid> Grids = new();
         public MapSunlightSnapshot? Snapshot;
-        public IRenderTexture? LiveMask;
         public Matrix3x2?[] LivePoses = [];
-        public Matrix3x2 LiveTransform;
-        public Vector2 LiveDirection;
         public bool LiveDirty;
         public IRenderTexture? Mask;
-        public IRenderTexture? Spare;
         public Matrix3x2 WorldToMask;
         public NetEntity Map;
         public Vector2 Direction;
-        public uint Frame;
-        public bool Temporal;
 
-        public bool SetLiveGrids(MapSunlightSnapshot snapshot, NetEntity map)
+        public Matrix3x2 WorldToSun => new(Direction.X, -Direction.Y, Direction.Y, Direction.X, 0f, 0f);
+        public Matrix3x2 SunToWorld => new(Direction.X, Direction.Y, -Direction.Y, Direction.X, 0f, 0f);
+
+        public void SetLiveGrids(MapSunlightSnapshot snapshot, NetEntity map)
         {
-            var partitionChanged = false;
+            // Keep the latest server fallback pose even when the contours and local render pose are unchanged.
             var i = 0;
             foreach (var grid in snapshot.Grids)
             {
@@ -277,11 +257,10 @@ internal sealed class MapSunlightOverlay : Overlay
                 if (i == Grids.Count)
                 {
                     Grids.Add(grid);
-                    partitionChanged = true;
+                    LiveDirty = true;
                 }
                 else
                 {
-                    partitionChanged |= Grids[i].Grid != grid.Grid;
                     LiveDirty |= !Grids[i].SameContours(grid);
                     Grids[i] = grid;
                 }
@@ -292,11 +271,8 @@ internal sealed class MapSunlightOverlay : Overlay
             if (i < Grids.Count)
             {
                 Grids.RemoveRange(i, Grids.Count - i);
-                partitionChanged = true;
+                LiveDirty = true;
             }
-
-            LiveDirty |= partitionChanged;
-            return partitionChanged;
         }
 
         public void SetGeometry(MapSunlightSnapshot snapshot, NetEntity map)
@@ -311,18 +287,16 @@ internal sealed class MapSunlightOverlay : Overlay
 
                 Direction = region.Direction;
                 Bounds.Add(region.Bounds);
+                var nearDepth = WorldToSun.TransformBox(region.Bounds).Left;
                 foreach (var strip in region.Lit)
                 {
-                    var a = new Vector2(strip.StartAtMin, strip.MinOffset);
+                    // Start at the near edge of the receiver's sun-space AABB, or earlier if the band crosses it.
+                    // This keeps the quad convex. The stencil clips it to the exact world-space receiver.
+                    var near = Math.Min(nearDepth, Math.Min(strip.EndAtMin, strip.EndAtMax));
+                    var a = new Vector2(near, strip.MinOffset);
                     var b = new Vector2(strip.EndAtMin, strip.MinOffset);
                     var c = new Vector2(strip.EndAtMax, strip.MaxOffset);
-                    var d = new Vector2(strip.StartAtMax, strip.MaxOffset);
-                    Vertices.Add(a);
-                    Vertices.Add(b);
-                    Vertices.Add(c);
-                    Vertices.Add(a);
-                    Vertices.Add(c);
-                    Vertices.Add(d);
+                    AddQuad(Vertices, a, b, c, new Vector2(near, strip.MaxOffset));
                 }
             }
         }
@@ -330,8 +304,6 @@ internal sealed class MapSunlightOverlay : Overlay
         public void Dispose()
         {
             Mask?.Dispose();
-            Spare?.Dispose();
-            LiveMask?.Dispose();
         }
     }
 }
